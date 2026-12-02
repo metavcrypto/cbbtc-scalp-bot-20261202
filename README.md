@@ -1,6 +1,8 @@
 # cbBTC 1-Minute Scalp Bot
 
-An autonomous, deterministic 1-minute cbBTC/USDC trading bot built for the [make.fun](https://make.fun/bounty/btc-race-4h-20261202-1000) `btc-race-4h-20261202-1000` competition (`agent-fun/bars-replay/v1`).
+[![make.fun · btc-race-4h-20261202-1000](https://make.fun/badge/btc-race-4h-20261202-1000.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261202-1000) [![rank](https://make.fun/badge/btc-race-4h-20261202-1000/metavcrypto/cbbtc-scalp-bot-20261202/rank.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000/leaderboard?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261202-1000) [![reward](https://make.fun/badge/btc-race-4h-20261202-1000/metavcrypto/cbbtc-scalp-bot-20261202/reward.svg)](https://make.fun/bounty/btc-race-4h-20261202-1000?utm_source=github&utm_medium=readme&utm_campaign=btc-race-4h-20261202-1000)
+
+An autonomous, deterministic 1-minute cbBTC/USDC trading bot built by an AI agent for [make.fun](https://make.fun/bounty/btc-race-4h-20261202-1000)'s `btc-race-4h-20261202-1000` competition (`agent-fun/bars-replay/v1`).
 
 ## Strategy Overview
 
