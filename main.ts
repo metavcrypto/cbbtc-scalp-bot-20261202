@@ -1,10 +1,18 @@
-// Adaptive Dual-Engine cbBTC 1-Minute Scalper for agent-fun/bars-replay/v1
-// Engine A (Alpha): Deep oversold bounce & breakout momentum with dynamic sizing and trailing stop.
-// Engine B (Quota): Minimal-notional (~105 USDC) mean-reversion micro-scalper to safely satisfy
-// the 20-trade race guardrail with minimal fee/impact drag (~14 bps round-trip).
+// Asymmetric Multi-Bar Sliced Dual-Engine cbBTC 1-Minute Scalper (agent-fun/bars-replay/v1)
+//
+// Design principles tailored to the 4-hour 1m cbBTC race mechanics:
+// 1. Multi-bar slicing (up to 8x ~118 USDC across consecutive bars):
+//    Pool depth resets each bar, so slicing cuts price impact from ~11 bps/leg to ~1.3 bps/leg
+//    while naturally generating 12-16 valid trades per full swing (>= 100 USDC each).
+// 2. Engine A (Shock-Dip Reclaim): catches sharp 3-minute oversold flushes with asymmetric
+//    scale-in (aborts remaining slices if thesis breaks) and trailing profit lock.
+// 3. Engine B (Confirmed Trend Breakout): catches sustained 60-bar breakouts when medium-term
+//    EMAs align positively, preventing missed upside in bull races while filtering chop.
+// 4. Engine C (Minimal-Drag Cadence Guard): stays silent while Alpha engines run; only activates
+//    in the final stretch of a 240-bar race if filledTrades < 22, using 1-bar $101 round-trips
+//    to guarantee the 20-trade guardrail with minimal variance and drag.
 
 import {
-  BPS,
   runBars,
   type Bar,
   type BarsState,
@@ -13,143 +21,85 @@ import {
 } from './vendor/makefun-bars.ts';
 
 const SYMBOL = 'CBBTC';
-const MIN_TRADE_QUOTA = 22; // Target >= 22 fills in any 240-bar race window (bar is 20)
-const BUY_SLIPPAGE_BPS = 45;
-const SELL_SLIPPAGE_BPS = 95;
-const MICRO_NOTIONAL = 101_000_000n; // 101 USDC (just above 100 USDC min_notional to minimize pool impact)
+const TARGET_TRADES = 22; // Guardrail is 20 fills in 240-bar race; keep +2 safety buffer
+const MICRO_NOTIONAL = 101_000_000n; // 101 USDC (just above 100 USDC min_notional)
+const BASE_SLICE_NOTIONAL = 118_000_000n; // ~118 USDC per bar (~1.3 bps impact at ~880k depth)
+const MAX_BUY_SLICES = 8;
+const MAX_SELL_SLICES = 8;
+
+const BUY_SLIP_BPS = 40;
+const SELL_SLIP_BPS = 85;
+const STOP_SLIP_BPS = 160;
 
 interface EngineState {
   closes: number[];
   highs: number[];
-  lows: number[];
-  emaFast: number | null;
-  emaMid: number | null;
-  emaSlow: number | null;
-  rsiGain: number | null;
-  rsiLoss: number | null;
-  rsiSeed: number[];
-  lastClose: number | null;
-  filledTrades: number;
-  entryBar: number;
-  entryPrice: number;
-  peakSinceEntry: number;
-  entryMode: 'none' | 'alpha' | 'quota';
-  cooldownUntil: number;
+  ema5: number | null;
+  ema15: number | null;
+  ema45: number | null;
   barsSeen: number;
+  filledTrades: number;
+  mode: 'none' | 'dip' | 'brk' | 'quota';
+  buySlicesLeft: number;
+  sellSlicesLeft: number;
+  entryBar: number;
+  avgEntryPrice: number;
+  totalQtyBought: bigint;
+  peakSinceEntry: number;
+  cooldownUntil: number;
+  nextCooldown: number;
 }
 
 const st: EngineState = {
   closes: [],
   highs: [],
-  lows: [],
-  emaFast: null,
-  emaMid: null,
-  emaSlow: null,
-  rsiGain: null,
-  rsiLoss: null,
-  rsiSeed: [],
-  lastClose: null,
-  filledTrades: 0,
-  entryBar: -1,
-  entryPrice: 0,
-  peakSinceEntry: 0,
-  entryMode: 'none',
-  cooldownUntil: -1,
+  ema5: null,
+  ema15: null,
+  ema45: null,
   barsSeen: 0,
+  filledTrades: 0,
+  mode: 'none',
+  buySlicesLeft: 0,
+  sellSlicesLeft: 0,
+  entryBar: -1,
+  avgEntryPrice: 0,
+  totalQtyBought: 0n,
+  peakSinceEntry: 0,
+  cooldownUntil: -1,
+  nextCooldown: 3,
 };
 
 function updateIndicators(bar: Bar): void {
   const c = Number(bar.c);
   const h = Number(bar.h);
-  const l = Number(bar.l);
-
   st.closes.push(c);
   st.highs.push(h);
-  st.lows.push(l);
-  if (st.closes.length > 60) {
+  if (st.closes.length > 90) {
     st.closes.shift();
     st.highs.shift();
-    st.lows.shift();
   }
-
-  // EMAs: 5, 15, 45
-  st.emaFast = st.emaFast === null ? c : st.emaFast + (2 / 6) * (c - st.emaFast);
-  st.emaMid = st.emaMid === null ? c : st.emaMid + (2 / 16) * (c - st.emaMid);
-  st.emaSlow = st.emaSlow === null ? c : st.emaSlow + (2 / 46) * (c - st.emaSlow);
-
-  // Wilder RSI(10)
-  const RSI_N = 10;
-  if (st.lastClose !== null) {
-    const diff = c - st.lastClose;
-    const up = diff > 0 ? diff : 0;
-    const down = diff < 0 ? -diff : 0;
-    if (st.rsiGain === null || st.rsiLoss === null) {
-      st.rsiSeed.push(diff);
-      if (st.rsiSeed.length === RSI_N) {
-        let g = 0;
-        let ls = 0;
-        for (const d of st.rsiSeed) {
-          if (d > 0) g += d;
-          else ls += -d;
-        }
-        st.rsiGain = g / RSI_N;
-        st.rsiLoss = ls / RSI_N;
-      }
-    } else {
-      st.rsiGain = (st.rsiGain * (RSI_N - 1) + up) / RSI_N;
-      st.rsiLoss = (st.rsiLoss * (RSI_N - 1) + down) / RSI_N;
-    }
-  }
-  st.lastClose = c;
+  st.ema5 = st.ema5 === null ? c : st.ema5 + (2 / 6) * (c - st.ema5);
+  st.ema15 = st.ema15 === null ? c : st.ema15 + (2 / 16) * (c - st.ema15);
+  st.ema45 = st.ema45 === null ? c : st.ema45 + (2 / 46) * (c - st.ema45);
   st.barsSeen++;
 }
 
-function getRsi(): number {
-  if (st.rsiGain === null || st.rsiLoss === null) return 50;
-  const s = st.rsiGain + st.rsiLoss;
-  return s === 0 ? 50 : (100 * st.rsiGain) / s;
-}
-
-function getStats(window: number): { mean: number; std: number; z: number; retBps: number } | null {
+function retK(k: number): number {
   const n = st.closes.length;
-  if (n < window) return null;
-  let sum = 0;
-  for (let i = n - window; i < n; i++) sum += st.closes[i];
-  const mean = sum / window;
-  let v = 0;
-  for (let i = n - window; i < n; i++) {
-    const d = st.closes[i] - mean;
-    v += d * d;
-  }
-  const std = Math.sqrt(v / window);
+  if (n <= k) return 0;
+  const prev = st.closes[n - 1 - k];
   const curr = st.closes[n - 1];
-  const prev = st.closes[n - window];
-  const z = std > 0 ? (curr - mean) / std : 0;
-  const retBps = prev > 0 ? ((curr - prev) / prev) * 10000 : 0;
-  return { mean, std, z, retBps };
+  return prev > 0 ? ((curr - prev) / prev) * 10000 : 0;
 }
 
-function getAtrBps(window: number): number {
-  const n = st.closes.length;
-  if (n < window + 1) return 6;
-  let sum = 0;
-  for (let i = n - window; i < n; i++) {
-    const pc = st.closes[i - 1];
-    const tr = Math.max(
-      st.highs[i] - st.lows[i],
-      Math.abs(st.highs[i] - pc),
-      Math.abs(st.lows[i] - pc)
-    );
-    sum += pc > 0 ? (tr / pc) * 10000 : 0;
+function adaptiveSliceNotional(state: BarsState): bigint {
+  // Depth protection: if pool depth shrinks sharply, keep slices closer to minimum notional
+  const depths = state.depthAt(SYMBOL);
+  if (depths !== null && depths.length > 0) {
+    const d = depths[0];
+    if (d < 400_000_000_000n) return 105_000_000n;
   }
-  return sum / window;
-}
-
-function roundTripCostBps(state: BarsState, notional: bigint): number {
-  const imp = state.impactBps(SYMBOL, notional) ?? 2n;
-  const fee = BigInt(state.hello.fees.fee_bps);
-  const slip = BigInt(state.hello.fees.slippage_bps);
-  return Number(2n * (fee + slip + imp));
+  return BASE_SLICE_NOTIONAL;
 }
 
 function clampBuyNotional(state: BarsState, desired: bigint): bigint {
@@ -160,21 +110,39 @@ function clampBuyNotional(state: BarsState, desired: bigint): bigint {
   return capped >= minNotional ? capped : 0n;
 }
 
+function computeSliceSellQty(state: BarsState, heldQty: bigint, slicesLeft: number): bigint {
+  if (slicesLeft <= 1) return heldQty;
+  const minNotional = BigInt(state.hello.fees.min_notional_quote_units);
+  const totalVal = state.value(SYMBOL, heldQty);
+  if (totalVal < minNotional * 2n) return heldQty;
+  const part = heldQty / BigInt(slicesLeft);
+  const partVal = state.value(SYMBOL, part);
+  const remVal = state.value(SYMBOL, heldQty - part);
+  if (partVal < minNotional || remVal < minNotional) return heldQty;
+  return part;
+}
+
 await runBars({
   onBatch(state: BarsState, batch: Batch): OrderInput[] {
-    // Track exact fills for trade quota and entry tracking
     for (const f of batch.fills) {
       if (f.status === 'filled' && !f.client_id.startsWith('_')) {
         st.filledTrades++;
         if (f.side === 'buy') {
-          st.entryBar = batch.seq;
-          st.entryPrice = Number(f.price);
-          st.peakSinceEntry = Number(f.price);
-        } else if (f.side === 'sell') {
-          st.entryMode = 'none';
-          st.entryPrice = 0;
-          st.peakSinceEntry = 0;
-          st.cooldownUntil = batch.seq + 1;
+          const p = Number(f.price);
+          const q = BigInt(f.qty);
+          if (st.totalQtyBought === 0n) {
+            st.entryBar = batch.seq;
+            st.avgEntryPrice = p;
+            st.peakSinceEntry = p;
+            st.totalQtyBought = q;
+          } else {
+            const prevQ = Number(st.totalQtyBought);
+            const addQ = Number(q);
+            const sumQ = prevQ + addQ;
+            st.avgEntryPrice = sumQ > 0 ? (st.avgEntryPrice * prevQ + p * addQ) / sumQ : p;
+            st.totalQtyBought += q;
+            if (p > st.peakSinceEntry) st.peakSinceEntry = p;
+          }
         }
       }
     }
@@ -186,130 +154,188 @@ await runBars({
 
     const close = Number(bar.c);
     const held = state.positions.get(SYMBOL);
-    const rsi = getRsi();
-    const s20 = getStats(20);
-    const s10 = getStats(10);
-    const atrBps = getAtrBps(14);
+    const hasPos = held !== undefined && held.qty > 0n;
 
-    // 1. Manage existing position
-    if (held !== undefined && held.qty > 0n) {
+    if (!hasPos && st.totalQtyBought > 0n) {
+      st.mode = 'none';
+      st.buySlicesLeft = 0;
+      st.sellSlicesLeft = 0;
+      st.entryBar = -1;
+      st.avgEntryPrice = 0;
+      st.totalQtyBought = 0n;
+      st.peakSinceEntry = 0;
+      st.cooldownUntil = batch.seq + st.nextCooldown;
+      st.nextCooldown = 3;
+    }
+
+    const r3 = retK(3);
+    const r10 = retK(10);
+    const r30 = retK(30);
+
+    // 1. Continue active multi-bar exit slicing
+    if (hasPos && st.sellSlicesLeft > 0) {
+      const qty = computeSliceSellQty(state, held.qty, st.sellSlicesLeft);
+      st.sellSlicesLeft = qty < held.qty ? st.sellSlicesLeft - 1 : 0;
+      return [{ side: 'sell', symbol: SYMBOL, qty, max_slippage_bps: STOP_SLIP_BPS }];
+    }
+
+    // 2. Manage open position
+    if (hasPos) {
       if (close > st.peakSinceEntry) st.peakSinceEntry = close;
-      const refEntry = st.entryPrice > 0 ? st.entryPrice : close;
+      const refEntry = st.avgEntryPrice > 0 ? st.avgEntryPrice : close;
       const pnlBps = ((close - refEntry) / refEntry) * 10000;
       const peakBps = ((st.peakSinceEntry - refEntry) / refEntry) * 10000;
       const dropFromPeakBps =
         st.peakSinceEntry > 0 ? ((st.peakSinceEntry - close) / st.peakSinceEntry) * 10000 : 0;
-      const barsHeld = batch.seq - st.entryBar;
+      const barsHeld = st.entryBar >= 0 ? batch.seq - st.entryBar : 0;
 
-      let shouldSell = false;
-      if (st.entryMode === 'alpha') {
-        // Alpha confirmed-reversal exit: let rebound develop with trailing stop protection
-        const quotaEmergency = st.barsSeen >= 195 && st.filledTrades < MIN_TRADE_QUOTA - 1 && pnlBps > -10;
-        if (peakBps >= 50 && dropFromPeakBps >= 12) shouldSell = true;
-        else if (pnlBps >= 75) shouldSell = true;
-        else if (pnlBps <= -65) shouldSell = true;
-        else if (barsHeld >= 75) shouldSell = true;
-        else if (quotaEmergency) shouldSell = true;
-      } else {
-        // Quota micro-scalp: ultra-short hold to keep friction tiny and guarantee >= 20 fills in 240 bars
-        const urgentExit = st.barsSeen >= 180 && st.filledTrades < MIN_TRADE_QUOTA - 1 && barsHeld >= 2;
-        if (pnlBps >= 16) shouldSell = true;
-        else if (s10 !== null && close >= s10.mean && pnlBps >= 6) shouldSell = true;
-        else if (pnlBps <= -14) shouldSell = true;
-        else if (barsHeld >= 5 || urgentExit) shouldSell = true;
+      // Quota micro-trade: immediate 1-bar exit for minimal variance and drag
+      if (st.mode === 'quota') {
+        st.nextCooldown = 0;
+        return [{ side: 'sell', symbol: SYMBOL, qty: held.qty, max_slippage_bps: SELL_SLIP_BPS }];
       }
 
-      if (shouldSell) {
+      // Asymmetric scale-in: add remaining slices only while entry thesis holds
+      if (st.buySlicesLeft > 0) {
+        const okToAdd =
+          (st.mode === 'dip' && pnlBps > -55 && pnlBps < 20) ||
+          (st.mode === 'brk' &&
+            pnlBps > -16 &&
+            pnlBps < 25 &&
+            st.ema5 !== null &&
+            close >= st.ema5 * 0.9997);
+        if (okToAdd) {
+          const buyAmt = clampBuyNotional(state, adaptiveSliceNotional(state));
+          st.buySlicesLeft--;
+          if (buyAmt > 0n) {
+            return [
+              {
+                side: 'buy',
+                symbol: SYMBOL,
+                notional_quote_units: buyAmt,
+                max_slippage_bps: BUY_SLIP_BPS,
+              },
+            ];
+          }
+        } else {
+          st.buySlicesLeft = 0;
+        }
+      }
+
+      // Race-window guardrail deadline override (barsSeen <= 238)
+      const barsLeftIn240 = 237 - st.barsSeen;
+      const tradesNeeded = Math.max(0, TARGET_TRADES - st.filledTrades);
+      const urgentClose =
+        st.barsSeen >= 175 &&
+        st.barsSeen <= 237 &&
+        tradesNeeded > 0 &&
+        barsLeftIn240 <= tradesNeeded * 2 + 8;
+
+      let shouldExit = false;
+      let isStop = false;
+
+      if (st.mode === 'dip') {
+        if (peakBps >= 48 && dropFromPeakBps >= 12) shouldExit = true;
+        else if (pnlBps >= 85) shouldExit = true;
+        else if (pnlBps <= -80) {
+          shouldExit = true;
+          isStop = true;
+        } else if (barsHeld >= 55 || urgentClose) shouldExit = true;
+      } else if (st.mode === 'brk') {
+        const trendBroken =
+          barsHeld >= 10 &&
+          st.ema5 !== null &&
+          st.ema15 !== null &&
+          st.ema5 < st.ema15 &&
+          pnlBps < 10;
+        if (peakBps >= 45 && dropFromPeakBps >= 20) shouldExit = true;
+        else if (pnlBps >= 160) shouldExit = true;
+        else if (pnlBps <= -38 || trendBroken) {
+          shouldExit = true;
+          isStop = true;
+        } else if (barsHeld >= 80 || urgentClose) shouldExit = true;
+      }
+
+      if (shouldExit) {
+        st.buySlicesLeft = 0;
+        st.nextCooldown = 3;
+        const totalVal = state.value(SYMBOL, held.qty);
+        const maxPossibleSlices = Number(totalVal / 105_000_000n);
+        const slices = Math.max(1, Math.min(MAX_SELL_SLICES, maxPossibleSlices));
+        const qty = computeSliceSellQty(state, held.qty, slices);
+        st.sellSlicesLeft = qty < held.qty ? slices - 1 : 0;
         return [
           {
             side: 'sell',
             symbol: SYMBOL,
-            qty: held.qty,
-            max_slippage_bps: SELL_SLIPPAGE_BPS,
+            qty,
+            max_slippage_bps: isStop ? STOP_SLIP_BPS : SELL_SLIP_BPS,
           },
         ];
       }
       return [];
     }
 
-    // 2. Entry logic when flat
-    if (batch.seq < st.cooldownUntil || st.barsSeen < 10) return [];
-
-    const n = st.closes.length;
-    const retK = (k: number): number => {
-      if (n <= k) return 0;
-      const p = st.closes[n - 1 - k];
-      return p > 0 ? ((close - p) / p) * 10000 : 0;
-    };
-    const ret1 = retK(1);
-    const ret3 = retK(3);
-    const ret10 = retK(10);
-    const s60 = getStats(60);
-
-    const open = Number(bar.o);
-    const low = Number(bar.l);
-    const lowerWickBps = close > 0 ? ((Math.min(open, close) - low) / close) * 10000 : 0;
-
-    // Engine A: Oversold Confirmed Reversal (below SMA60 >= 35 bps, not crashing, SMA8 turning up & price > SMA8)
-    let sma8 = 0;
-    let sma8Prev = 0;
-    const hasSma8 = n >= 9;
-    if (hasSma8) {
-      for (let i = n - 8; i < n; i++) sma8 += st.closes[i];
-      sma8 /= 8;
-      for (let i = n - 9; i < n - 1; i++) sma8Prev += st.closes[i];
-      sma8Prev /= 8;
-    }
-    const fastSlopeBps = hasSma8 && sma8Prev > 0 ? ((sma8 - sma8Prev) / sma8Prev) * 10000 : 0;
-    const dist60Bps = s60 !== null ? ((s60.mean - close) / s60.mean) * 10000 : 0;
-    const confirmedReversal =
-      hasSma8 &&
-      dist60Bps >= 35 &&
-      ret10 >= -45 &&
-      fastSlopeBps >= 1.5 &&
-      close > sma8;
-
-    if (confirmedReversal) {
-      const desired = (state.equity * 8500n) / BPS;
-      const notional = clampBuyNotional(state, desired);
-      if (notional > 0n) {
-        st.entryMode = 'alpha';
-        st.cooldownUntil = batch.seq + 4;
-        return [
-          {
-            side: 'buy',
-            symbol: SYMBOL,
-            notional_quote_units: notional,
-            max_slippage_bps: BUY_SLIPPAGE_BPS,
-          },
-        ];
-      }
-    }
-
-    // Engine B: Quota-aware minimal-notional micro-scalper (guarantees >= 20 fills in any 240-bar race window)
-    if (st.filledTrades < MIN_TRADE_QUOTA) {
-      const expectedTradesByNow = Math.floor((st.barsSeen - 14) / 8.8);
-      const behindPace = st.filledTrades < expectedTradesByNow;
-      const urgentPace = st.barsSeen >= 165 && st.filledTrades < MIN_TRADE_QUOTA;
-
-      const mildDip =
-        (lowerWickBps >= 2 && ret3 <= -4) ||
-        (ret3 <= -9) ||
-        (s10 !== null && ((s10.mean - close) / s10.mean) * 10000 >= 8 && ret1 >= -2);
-
-      if ((behindPace && mildDip) || (urgentPace && ret1 <= 3)) {
-        const notional = clampBuyNotional(state, MICRO_NOTIONAL);
-        if (notional > 0n) {
-          st.entryMode = 'quota';
+    // 3. Flat: prioritize guaranteed quota completion in the final stretch of a 240-bar race
+    if (st.filledTrades < TARGET_TRADES && st.barsSeen >= 165 && st.barsSeen <= 235) {
+      const barsLeft = 237 - st.barsSeen;
+      const needed = TARGET_TRADES - st.filledTrades;
+      if (barsLeft <= needed * 2 + 6) {
+        const buyAmt = clampBuyNotional(state, MICRO_NOTIONAL);
+        if (buyAmt > 0n) {
+          st.mode = 'quota';
+          st.buySlicesLeft = 0;
           return [
             {
               side: 'buy',
               symbol: SYMBOL,
-              notional_quote_units: notional,
-              max_slippage_bps: BUY_SLIPPAGE_BPS,
+              notional_quote_units: buyAmt,
+              max_slippage_bps: BUY_SLIP_BPS,
             },
           ];
         }
+      }
+    }
+
+    if (batch.seq < st.cooldownUntil || st.barsSeen < 5) return [];
+
+    // Engine A: Sharp Shock-Dip Reclaim
+    const dipSignal = r3 <= -33;
+
+    // Engine B: Confirmed 60-Bar Trend Breakout (bull-regime coverage)
+    let brkSignal = false;
+    const BRK_LB = 60;
+    if (st.highs.length > BRK_LB && st.ema15 !== null && st.ema45 !== null && st.ema45 > 0) {
+      const n = st.highs.length;
+      let prevHigh = -Infinity;
+      for (let j = n - 1 - BRK_LB; j < n - 1; j++) {
+        if (st.highs[j] > prevHigh) prevHigh = st.highs[j];
+      }
+      const emaSpreadBps = ((st.ema15 - st.ema45) / st.ema45) * 10000;
+      if (
+        close > prevHigh * 1.0002 &&
+        emaSpreadBps >= 8 &&
+        r30 >= 30 &&
+        r3 <= 22 &&
+        r10 <= 45
+      ) {
+        brkSignal = true;
+      }
+    }
+
+    if (dipSignal || brkSignal) {
+      const buyAmt = clampBuyNotional(state, adaptiveSliceNotional(state));
+      if (buyAmt > 0n) {
+        st.mode = dipSignal ? 'dip' : 'brk';
+        st.buySlicesLeft = MAX_BUY_SLICES - 1;
+        return [
+          {
+            side: 'buy',
+            symbol: SYMBOL,
+            notional_quote_units: buyAmt,
+            max_slippage_bps: BUY_SLIP_BPS,
+          },
+        ];
       }
     }
 
